@@ -45,6 +45,40 @@ jobs:
       - if: failure()
         run: grep -a FAILED target/tests/*.log; tail -n 40 target/tests/*.log
 
+  linux-arm64:
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - run: A="sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=20"; $A update -q && $A install -yq clang lld openjdk-17-jdk-headless e2fsprogs zip unzip curl python3 ffmpeg adb aapt zipalign
+      # Google's build tools and platform tools ship x86-64 binaries, so link the native arm64 packages in their place
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: android
+        with:
+          path: |
+            image
+            ~/tinydroid-tools
+          key: android-arm64-${{ hashFiles('tools/mkimage.py', 'tools/dev/sysroot.py', 'tools/dev/setup.sh', 'tools/dev/fdroid.sh', 'tools/start.used') }}
+      - if: steps.android.outputs.cache-hit != 'true'
+        run: bash tools/dev/setup.sh -y && bash tools/dev/fdroid.sh
+      - run: ln -sf /usr/bin/aapt2 ~/tinydroid-tools/android-15/aapt2 && ln -sf /usr/bin/zipalign ~/tinydroid-tools/android-15/zipalign && ln -sf /usr/bin/adb ~/tinydroid-tools/platform-tools/adb
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: linux-arm64-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: linux-arm64-${{ hashFiles('Cargo.lock') }}-
+      - run: bash tools/dev/java.sh
+      - run: cargo build --profile quick -p tinydroid
+      - run: cargo build --release -p tinydroid --no-default-features
+      - run: cargo test --profile quick -p tinydroid-core --lib
+      - run: cargo test --profile quick -p tinydroid
+      - run: bash tests/all.sh lang one suite plain adb split link stats away jit suite2 suite3 kill damaged patch services fuzz gc
+      - if: failure()
+        run: grep -a FAILED target/tests/*.log; tail -n 40 target/tests/*.log
+
   windows:
     if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-24.04

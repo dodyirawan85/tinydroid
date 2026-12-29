@@ -472,11 +472,16 @@ fn libc(r: &mut dyn Table) {
 }
 
 // ---- the same functions for the usual cases: native code calls them without anybody noticing (cpu.rs, `leaf`) ----
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), target_arch = "aarch64"))]
+fn find(p: u64, v: u8, n: u64) -> u64 { extern "C" { fn memchr(p: *const u8, v: i32, n: usize) -> *const u8; } unsafe { memchr(p as usize as *const u8, v as i32, n.min(1 << 48) as usize) as usize as u64 } }
+#[cfg(all(not(target_arch = "wasm32"), not(target_arch = "aarch64")))]
 fn find(p: u64, v: u8, n: u64) -> u64 { extern "C" { fn memchr(p: *const u8, v: i32, n: usize) -> *const u8; } unsafe { memchr(p as usize as *const u8, v as i32, n.min(1 << 47) as usize) as usize as u64 } }
 #[cfg(target_arch = "wasm32")]
 fn find(p: u64, v: u8, n: u64) -> u64 { (0..n).find(|i| unsafe { *((p + i) as usize as *const u8) } == v).map_or(0, |i| p + i) }
 /// Addresses from which a program has something to read, or which it may write to: the rest gets an answer the long way.
+#[cfg(target_arch = "aarch64")]
+fn ok(p: u64) -> bool { p >= 4096 && p >> 48 == 0 }
+#[cfg(not(target_arch = "aarch64"))]
 fn ok(p: u64) -> bool { p >= 4096 && p >> 47 == 0 }
 /// What takes long uses up more of the slice.
 fn time(c: &mut Cpu, n: u64) { c.left = c.left.saturating_sub((n.min(1 << 22) >> 2) as i32); }

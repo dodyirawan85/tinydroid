@@ -310,8 +310,10 @@ fn main() {
         if !o.window { os::console(); } else { o.cfg.net = !off; if o.adb.is_none() { o.adb = Some(5555); } }
     }
     if noadb { o.adb = None; }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if jit { tinydroid_core::a64::jit::offer(os::translate); }
     #[cfg(target_arch = "x86_64")]
-    if jit { tinydroid_core::a64::jit::offer(os::translate); tinydroid_core::dj::offer(os::java_code); }
+    if jit { tinydroid_core::dj::offer(os::java_code); }
     let _ = jit;
     #[cfg(windows)]
     if o.window && o.sys.is_empty() && !home.join("image/system").exists() { let me = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or("tinydroid.exe".into()); os::window::say(&[&tr!("The folder \"image\" is missing. It belongs next to {0}.", me), &tr!("Extract the whole ZIP file to a folder first, then start {0} from there.", me)]); std::process::exit(1); }

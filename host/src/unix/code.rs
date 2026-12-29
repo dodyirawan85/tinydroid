@@ -1,7 +1,10 @@
 //! Memory for translated code on Linux (jit in the core), and what faults have to do with it.
 //! It needs nothing but the C library, so that tests and examples of the core can use this file, too.
 use tinydroid_core::a64::{jit, trap};
+#[cfg(target_arch = "x86_64")]
 use tinydroid_core::gl::jit::{provide as shaders, ROOM};
+#[cfg(not(target_arch = "x86_64"))]
+const ROOM: usize = 0;
 use std::ffi::{c_char, c_int, c_void};
 extern "C" {
     fn mmap(a: *mut c_void, n: usize, p: c_int, f: c_int, fd: c_int, o: i64) -> *mut c_void;
@@ -44,7 +47,10 @@ pub fn provide(len: usize, less: bool, near: usize) -> Result<(), &'static str> 
         RW = rw as usize;
         catch(8);
         catch(7);
+        #[cfg(target_arch = "aarch64")]
+        catch(4);
         jit::provide(jit::Space { rw: rw as usize, rx: rx as usize, len, drop: drop_, traps: true }, less);
+        #[cfg(target_arch = "x86_64")]
         shaders(rw as usize + len, rx as usize + len, ROOM);
     }
     Ok(())
@@ -53,15 +59,17 @@ pub fn provide(len: usize, less: bool, near: usize) -> Result<(), &'static str> 
 pub fn catch(sig: c_int) { unsafe { let a = Act { f: signal as *const () as usize, mask: [0; 16], flags: 4 | 0x4000_0000, restorer: 0 }; sigaction(sig, &a, std::ptr::null_mut()); } }
 extern "C" fn signal(sig: c_int, info: *const u8, ctx: *mut c_void) {
     unsafe {
-        let a = *(info.add(16) as *const usize);
-        if resume(ctx, if sig == 8 { 0 } else { a }) { return; }
+        let a = if sig == 8 || sig == 4 { 0 } else { *(info.add(16) as *const usize) };
+        if resume(ctx, a) { return; }
         // nobody waits for it: the usual end
         sigaction(sig, &NONE, std::ptr::null_mut());
     }
 }
 /// Where the registers are in a ucontext, in the order of their numbers
+#[cfg(target_arch = "x86_64")]
 const GP: [usize; 16] = [13, 14, 12, 11, 15, 10, 9, 8, 0, 1, 2, 3, 4, 5, 6, 7];
 /// A fault that is nobody's. True if execution goes on where somebody waits for it.
+#[cfg(target_arch = "x86_64")]
 pub unsafe fn resume(ctx: *mut c_void, a: usize) -> bool {
     let g = (ctx as usize + 40) as *mut u64;
     let fp = *g.add(23) as *const u8;
@@ -72,16 +80,49 @@ pub unsafe fn resume(ctx: *mut c_void, a: usize) -> bool {
     *g.add(17) = r.flags;
     true
 }
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn resume(ctx: *mut c_void, a: usize) -> bool {
+    // Linux aarch64 ucontext_t: uc_mcontext starts at offset 176 (fault_address 176, regs[31] 184, sp 432, pc 440, pstate 448, __reserved 464).
+    let m = (ctx as usize + 176) as *mut u64;
+    let regs = m.add(1);
+    let mut x = [0u64; 31];
+    std::ptr::copy_nonoverlapping(regs, x.as_mut_ptr(), 31);
+    let mut v = [[0u64; 2]; 32];
+    let mut p = (ctx as usize + 464) as *const u8;
+    let end = p.add(4096);
+    while p.add(8) <= end {
+        let magic = (p as *const u32).read_unaligned();
+        let size = (p.add(4) as *const u32).read_unaligned() as usize;
+        if magic == 0 || size < 8 || p.add(size) > end { break; }
+        // FPSIMD_MAGIC: vregs[32] starts after {magic, size, fpsr, fpcr} (16 bytes).
+        if magic == 0x4650_8001 && size >= 16 + 32 * 16 {
+            std::ptr::copy_nonoverlapping(p.add(16) as *const [u64; 2], v.as_mut_ptr(), 32);
+            break;
+        }
+        p = p.add(size);
+    }
+    let mut r = trap::Regs { x, sp: *m.add(32), pc: *m.add(33), pstate: *m.add(34), v: v.as_ptr() };
+    if !trap::fault(&mut r, a as u64) { return false; }
+    std::ptr::copy_nonoverlapping(r.x.as_ptr(), regs, 31);
+    *m.add(32) = r.sp;
+    *m.add(33) = r.pc;
+    *m.add(34) = r.pstate;
+    true
+}
 
 // ---- the same for code made from Java (dj in the core), in a place of its own ----
+#[cfg(target_arch = "x86_64")]
 static mut DFD: c_int = -1;
+#[cfg(target_arch = "x86_64")]
 static mut DRW: usize = 0;
+#[cfg(target_arch = "x86_64")]
 fn ddrop(a: usize, n: usize, all: bool) {
     let (a, e) = (a & !4095, (a + n + 4095) & !4095);
     if e == a { return; }
     unsafe { if all { fallocate(DFD, 3, a as i64, (e - a) as i64); } madvise((DRW + a) as *mut c_void, e - a, 4); }
 }
 /// `more`: so much address space stays free behind the code that can run, for files (`shelf`)
+#[cfg(target_arch = "x86_64")]
 pub fn java(len: usize, more: usize) -> Result<tinydroid_core::dj::Space, &'static str> {
     unsafe {
         let mut fd = memfd_create(c"java".as_ptr(), 0x11);

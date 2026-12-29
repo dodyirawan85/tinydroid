@@ -8,21 +8,34 @@
 //! The memory for the code is there twice, once to write and once to execute; nobody may do both
 //! in the same place. The host provides it. Without it, and in the browser, everything is
 //! interpreted as before.
+#[cfg(target_arch = "x86_64")]
 pub mod gen;
 pub mod info;
+#[cfg(target_arch = "x86_64")]
 pub mod vec;
+#[cfg(target_arch = "x86_64")]
 pub mod x86;
+#[cfg(target_arch = "aarch64")]
+pub mod arm64;
+#[cfg(target_arch = "aarch64")]
+pub mod gen_arm64;
 #[cfg(test)]
 pub(crate) mod test;
 use super::cpu::*;
 use super::trap::{self, Regs};
+#[cfg(target_arch = "x86_64")]
 use gen::*;
+#[cfg(target_arch = "aarch64")]
+use gen_arm64::*;
 use std::collections::HashMap;
 use std::mem::offset_of;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Mutex, MutexGuard, TryLockError};
+#[cfg(target_arch = "x86_64")]
 use x86::*;
+#[cfg(target_arch = "aarch64")]
+use arm64::*;
 
 /// Memory for code: `rw` and `rx` show the same bytes. `drop` takes the pages in a range of `rw` out of our memory
 /// (they stay in `rx`), or, if `all`, their contents too.
@@ -274,13 +287,22 @@ pub fn report() -> String { jit().map_or("jit: off".into(), |j| j.report()) }
 pub fn jit() -> Option<&'static mut Jit> { unsafe { J.as_deref_mut() } }
 #[inline(always)]
 pub fn on() -> bool { match unsafe { ON } { 2 => true, 1 => false, _ => first() } }
+#[cfg(target_arch = "x86_64")]
 pub fn has_aes() -> bool { std::arch::is_x86_feature_detected!("aes") && std::arch::is_x86_feature_detected!("pclmulqdq") }
+#[cfg(target_arch = "aarch64")]
+pub fn has_aes() -> bool { std::arch::is_aarch64_feature_detected!("aes") && std::arch::is_aarch64_feature_detected!("pmull") }
 
 /// The host has memory for code. `less`: do not use what this processor has beyond x86-64-v2 (for tests).
 pub fn provide(s: Space, less: bool) {
-    use std::arch::is_x86_feature_detected as f;
-    let v3 = !less && f!("avx2") && f!("bmi1") && f!("bmi2") && f!("lzcnt");
-    let mut j = Box::new(Jit { s, all_of: s.len, top: 0, free: s.len, high: 0, st: Stubs::default(), tabs: [Tab::new(), Tab::new()], near: (0..HANDS).map(|_| [vec![], vec![]]).collect(), old: vec![], slots: COUNTS, regions: vec![], split: 0, turned: None, press: 0, notes: vec![], has: (v3, v3, v3 && f!("fma")), traps: s.traps, touched: 0, often: OFTEN, step: STEP, all: false, greedy: false, stats: Stats::default(), slow: Default::default(), odd: HashMap::new(), calm: None, more: false });
+    #[cfg(target_arch = "x86_64")]
+    let has = {
+        use std::arch::is_x86_feature_detected as f;
+        let v3 = !less && f!("avx2") && f!("bmi1") && f!("bmi2") && f!("lzcnt");
+        (v3, v3, v3 && f!("fma"))
+    };
+    #[cfg(target_arch = "aarch64")]
+    let has = { let _ = less; (true, true, true) };
+    let mut j = Box::new(Jit { s, all_of: s.len, top: 0, free: s.len, high: 0, st: Stubs::default(), tabs: [Tab::new(), Tab::new()], near: (0..HANDS).map(|_| [vec![], vec![]]).collect(), old: vec![], slots: COUNTS, regions: vec![], split: 0, turned: None, press: 0, notes: vec![], has, traps: s.traps, touched: 0, often: OFTEN, step: STEP, all: false, greedy: false, stats: Stats::default(), slow: Default::default(), odd: HashMap::new(), calm: None, more: false });
     j.stubs();
     if j.all_of > USUAL { j.room(unsafe { GAME }); }
     unsafe { J = Some(j); ON = 2; }
@@ -294,6 +316,7 @@ pub fn game(on: bool) { unsafe { GAME = on; } if let Some(j) = jit() { j.room(on
 pub fn off() { unsafe { ON = 1; } }
 pub fn again() { unsafe { if J.is_some() { ON = 2; } } }
 
+#[cfg(target_arch = "x86_64")]
 fn field(o: usize) -> Mem { at(RBP, o as i32 - BIAS) }
 /// What the processor does with numbers inside of translated code: `invalid` is not masked, so that we hear of it
 const QUICK: u32 = 0x1f00;
@@ -353,6 +376,7 @@ impl Jit {
     fn rx(&self, at: usize) -> u64 { (self.s.rx + at) as u64 }
     fn put(&mut self, at: usize, b: &[u8]) { assert!(at + b.len() <= self.s.len); unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), (self.s.rw + at) as *mut u8, b.len()); } }
     /// Code and constants that are there once
+    #[cfg(target_arch = "x86_64")]
     fn stubs(&mut self) {
         let pool = vec::pool();
         let mut b: Vec<u8> = vec![];
@@ -466,8 +490,187 @@ impl Jit {
         self.top = FIXED;
         (self.s.drop)(0, FIXED, false);
     }
+    #[cfg(target_arch = "aarch64")]
+    fn stubs(&mut self) {
+        let mut a = Asm::new(self.rx(0));
+        // enter(cpu: x0, code: x1) -> u64
+        self.st.enter = a.here();
+        // Keep x18 untouched for Darwin/macOS compatibility.
+        a.stp_x_pre(19, 20, 31, -160);
+        a.stp_x(21, 22, 31, 16);
+        a.stp_x(23, 24, 31, 32);
+        a.stp_x(25, 26, 31, 48);
+        a.stp_x(27, 28, 31, 64);
+        a.stp_x(29, 30, 31, 80);
+        a.stp_d(8, 9, 31, 96);
+        a.stp_d(10, 11, 31, 112);
+        a.stp_d(12, 13, 31, 128);
+        a.stp_d(14, 15, 31, 144);
+        a.mov_x(CPU_REG, 0);
+        // sp -> Cpu.land (move via SCR0 since str_x cannot read sp directly)
+        a.add_imm_x(SCR0, 31, 0);
+        a.str_x(SCR0, CPU_REG, offset_of!(Cpu, land) as i32);
+        // Save host FPCR into Cpu.mx0; load guest FPCR. FPSR is intentionally left unsynced to match the interpreter.
+        a.mrs_fpcr(SCR0);
+        a.str_w(SCR0, CPU_REG, offset_of!(Cpu, mx0) as i32);
+        a.ldr_w(SCR0, CPU_REG, offset_of!(Cpu, fpcr) as i32);
+        a.msr_fpcr(SCR0);
+        // Load guest NZCV from Cpu.jf (N=15, Z=14, C=13, V=12 -> bits 31..28).
+        a.ldrh(SCR0, CPU_REG, offset_of!(Cpu, jf) as i32);
+        a.lsl_imm_x(SCR0, SCR0, 16);
+        a.msr_nzcv(SCR0);
+        // Load slice budget (sign-extended i32 -> x27).
+        a.w(0xb980_0000 | ((offset_of!(Cpu, left) as u32) >> 2) << 10 | (CPU_REG as u32) << 5 | LEFT_REG as u32);
+        a.br(1);
+
+        // Exit stubs that jumped directly out of guest code save `jf` and `fpcr`.
+        self.st.leave = a.here();
+        a.mov_x(19, 0);
+        a.ldr_x(SCR0, CPU_REG, offset_of!(Cpu, land) as i32);
+        a.add_imm_x(31, SCR0, 0);
+        a.str_w(LEFT_REG, CPU_REG, offset_of!(Cpu, left) as i32);
+        a.mrs_nzcv(SCR0);
+        a.lsr_imm_x(SCR0, SCR0, 16);
+        a.strh(SCR0, CPU_REG, offset_of!(Cpu, jf) as i32);
+        a.mrs_fpcr(SCR0);
+        a.str_w(SCR0, CPU_REG, offset_of!(Cpu, fpcr) as i32);
+        let leave_raw = a.here();
+        // Restore host FPCR and callee-saved frame.
+        a.ldr_w(SCR0, CPU_REG, offset_of!(Cpu, mx0) as i32);
+        a.msr_fpcr(SCR0);
+        a.mov_x(0, 19);
+        a.ldp_d(14, 15, 31, 144);
+        a.ldp_d(12, 13, 31, 128);
+        a.ldp_d(10, 11, 31, 112);
+        a.ldp_d(8, 9, 31, 96);
+        a.ldp_x(29, 30, 31, 80);
+        a.ldp_x(27, 28, 31, 64);
+        a.ldp_x(25, 26, 31, 48);
+        a.ldp_x(23, 24, 31, 32);
+        a.ldp_x(21, 22, 31, 16);
+        a.ldp_x_post(19, 20, 31, 160);
+        a.ret();
+
+        // leave_raw: used when `Cpu.jf` and `Cpu.fpcr` were already saved (from `slow` or `fault` inside `slow`).
+        let leave_stopped = a.here();
+        a.mov_x(19, 0);
+        a.ldr_x(SCR0, CPU_REG, offset_of!(Cpu, land) as i32);
+        a.add_imm_x(31, SCR0, 0);
+        a.b_to(leave_raw);
+
+        // Exit ways: called with BL so x30 holds `site`.
+        let leave = self.st.leave;
+        let way = |a: &mut Asm, why: u64| {
+            let p = a.here();
+            a.str_x(30, CPU_REG, offset_of!(Cpu, site) as i32);
+            a.movi(0, why);
+            a.b_to(leave);
+            p
+        };
+        self.st.miss = way(&mut a, MISS);
+        self.st.intp = way(&mut a, INTP);
+        self.st.brk = way(&mut a, BRK);
+
+        // Lookup miss: store guest PC (x16) and return LOOKUP.
+        let none = a.here();
+        a.str_x(SCR0, CPU_REG, offset_of!(Cpu, pc) as i32);
+        a.movi(0, LOOKUP);
+        a.b_to(leave);
+
+        // far: open-addressing lookup for guest PC in SCR0 (x16).
+        let far = a.here();
+        self.st.far = far;
+        a.ldr_x(SCR1, CPU_REG, offset_of!(Cpu, base) as i32);
+        a.sub_x(SCR1, SCR0, SCR1);
+        // Check (pc - base) >> 34 == 0 and aligned to 4.
+        a.lsr_imm_x(SCR2, SCR1, 34);
+        a.cbnz_x_to(SCR2, none);
+        a.tbnz_to(SCR1, 0, none);
+        a.tbnz_to(SCR1, 1, none);
+        // key = ((pc - base) >> 2) as u32
+        a.lsr_imm_x(SCR1, SCR1, 2);
+        // slot = (key.wrapping_mul(MIX) >> 12) & mask
+        a.movi(SCR2, MIX as u64);
+        a.mul_w(SCR2, SCR1, SCR2);
+        a.lsr_imm_w(SCR2, SCR2, 12);
+        a.ldr_w(0, CPU_REG, offset_of!(Cpu, mask) as i32);
+        a.and_w(SCR2, SCR2, 0);
+        // entry ptr = tab + slot * 8 (kept in SCR2)
+        a.lsl_imm_x(SCR2, SCR2, 3);
+        a.ldr_x(0, CPU_REG, offset_of!(Cpu, tab) as i32);
+        a.add_x(SCR2, 0, SCR2);
+        let again = a.here();
+        a.ldr_w(0, SCR2, 0);
+        // Non-flag-setting compare so guest NZCV survives indirect dispatch (BR/BLR/RET).
+        a.sub_w(0, 0, SCR1);
+        a.w(0x3500_0000); // CBNZ w0, skip (patched below)
+        let ne_at = a.off() - 4;
+        // key matches: load offset (hi u32)
+        a.ldr_w(SCR2, SCR2, 4);
+        a.cbz_w_to(SCR2, none);
+        a.movi(SCR1, self.s.rx as u64);
+        a.add_x(SCR2, SCR1, SCR2);
+        // Cache [guest_pc, host_pc] into Cpu.near[(pc & NEAR) >> 2].
+        a.and_near_w(SCR1, SCR0);
+        a.lsl_imm_x(SCR1, SCR1, 2);
+        a.ldr_x(0, CPU_REG, offset_of!(Cpu, near) as i32);
+        a.add_x(SCR1, 0, SCR1);
+        a.str_x(SCR0, SCR1, 0);
+        a.str_x(SCR2, SCR1, 8);
+        a.br(SCR2);
+        // CBNZ target: empty slot -> none, else probe next entry.
+        let skip = a.here();
+        a.put_at(ne_at, cbz_enc(false, true, 0, skip as i64 - (self.rx(ne_at)) as i64));
+        a.ldr_w(0, SCR2, 4);
+        a.cbz_w_to(0, none);
+        a.add_imm_x(SCR2, SCR2, 8);
+        a.b_to(again);
+
+        // disp: direct-mapped near cache check then `far`.
+        self.st.disp = a.here();
+        emit_goal(&mut a, far);
+
+        // slow: call Rust `slow(cpu, pc)` for one instruction (pc in SCR0 / x16).
+        self.st.slow = a.here();
+        a.stp_x_pre(30, 31, 31, -16);
+        // Note: 31 in stp_x_pre rt2 encodes XZR, not SP.
+        a.str_w(LEFT_REG, CPU_REG, offset_of!(Cpu, left) as i32);
+        a.mrs_nzcv(SCR1);
+        a.lsr_imm_x(SCR1, SCR1, 16);
+        a.strh(SCR1, CPU_REG, offset_of!(Cpu, jf) as i32);
+        a.mrs_fpcr(SCR1);
+        a.str_w(SCR1, CPU_REG, offset_of!(Cpu, fpcr) as i32);
+        a.ldr_w(SCR1, CPU_REG, offset_of!(Cpu, mx0) as i32);
+        a.msr_fpcr(SCR1);
+        a.mov_x(0, CPU_REG);
+        a.mov_x(1, SCR0);
+        a.movi(SCR1, slow as extern "C" fn(*mut Cpu, u64) -> u64 as usize as u64);
+        a.blr(SCR1);
+        a.mov_x(19, 0);
+        a.ldr_w(SCR1, CPU_REG, offset_of!(Cpu, fpcr) as i32);
+        a.msr_fpcr(SCR1);
+        a.ldrh(SCR1, CPU_REG, offset_of!(Cpu, jf) as i32);
+        a.lsl_imm_x(SCR1, SCR1, 16);
+        a.msr_nzcv(SCR1);
+        a.w(0xb980_0000 | ((offset_of!(Cpu, left) as u32) >> 2) << 10 | (CPU_REG as u32) << 5 | LEFT_REG as u32);
+        a.cbnz_x_to(19, a.here() + 12);
+        a.ldp_x_post(30, 31, 31, 16);
+        a.ret();
+        a.add_imm_x(31, 31, 16);
+        a.movi(0, STOPPED);
+        a.b_to(leave_stopped);
+        self.st.fsave = leave_stopped; // reuse empty Stubs slot for leave_stopped (used by fault inside `slow`)
+
+        let b = a.b;
+        assert!(b.len() <= FIXED, "aarch64 stubs {} > {}", b.len(), FIXED);
+        self.put(0, &b);
+        clear_cache(self.s.rw, self.s.rx, FIXED);
+        self.top = FIXED;
+        (self.s.drop)(0, FIXED, false);
+    }
     /// The jump or call at `at` leads somewhere else from now on. Its five bytes lie in one word (Gen::leave), and that is written at once: another
     /// thread that runs there sees the old or the new one.
+    #[cfg(target_arch = "x86_64")]
     fn patch(&mut self, at: usize, op: u8, d: i32) {
         let (w, k) = ((self.s.rw + at) & !7, (at & 7) * 8);
         let m = 0xff_ffff_ffffu64 << k;
@@ -475,6 +678,12 @@ impl Jit {
         let w = unsafe { &*(w as *const std::sync::atomic::AtomicU64) };
         let old = w.load(std::sync::atomic::Ordering::Relaxed);
         w.store(old & !m | v, std::sync::atomic::Ordering::Release);
+    }
+    #[cfg(target_arch = "aarch64")]
+    fn patch(&mut self, at: usize, _op: u8, d: i32) {
+        let word = b_enc(d as i64);
+        unsafe { &*((self.s.rw + at) as *const AtomicU32) }.store(word, Release);
+        clear_cache(self.s.rw + at, self.s.rx + at, 4);
     }
     /// Something was written. What is in memory twice counts twice, so the side for writing goes away now and then.
     fn touch(&mut self) { self.touched += 1; if self.touched >= 32 { self.touched = 0; (self.s.drop)(0, self.held(), false); } }
@@ -545,30 +754,53 @@ impl Jit {
         let mut look = Seen { mask: self.slots - 1, careful, least: if self.often > 8 { (self.enough() / 16).max(2) } else { 1 }, page: u64::MAX, odd: &self.odd };
         let u = unit(pc, &mut look, &self.st, self.rx(self.top), self.has, careful || !self.traps, all, self.greedy, many() || EVER.load(Relaxed))?;
         let at = self.top;
-        assert!(at + u.code.len() <= self.s.len, "a unit of {} bytes", u.code.len());
+        assert!(at + u.code.len() <= self.s.len && (self.split == 0 || at + u.code.len() <= self.free), "a unit of {} bytes", u.code.len());
         self.put(at - 8, &u.lo.to_le_bytes());
         self.put(at, &u.code);
+        #[cfg(target_arch = "aarch64")]
+        clear_cache(self.s.rw + at, self.s.rx + at, u.code.len());
         self.top += u.code.len();
         let b = &mut self.notes;
         let note = b.len() as u32;
         if b.capacity() - b.len() < 4096 { b.reserve_exact(64 << 10); }
-        let of = |m: &[u8; 32], h: &u8| m.iter().position(|x| x == h).unwrap_or(255) as u8;
-        b.extend(HOSTS.iter().map(|h| of(&u.map, h)));
-        b.extend(VHOSTS.iter().map(|h| of(&u.vmap, h)));
-        num(b, u.outs.len() as u64);
-        debug_assert!(u.hi - u.lo < 1 << 32);
-        let mut p = 0;
-        for o in &u.outs { num(b, (*o - p) as u64); p = *o; }
-        num(b, u.traps.len() as u64);
-        let (mut p, mut q, mut m) = (0u32, 0i64, 0u32);
-        for t in &u.traps {
-            let k = (t.pc.wrapping_sub(u.lo) / 4) as i64;
-            let d = k - q;
-            num(b, (t.at - p) as u64);
-            num(b, ((d << 1 ^ d >> 63) as u64) << 4 | ((t.dirty != m) as u64) << 3 | t.fl as u64);
-            if t.dirty != m { num(b, t.dirty as u64); m = t.dirty; }
-            p = t.at;
-            q = k;
+        #[cfg(target_arch = "x86_64")]
+        {
+            let of = |m: &[u8; 32], h: &u8| m.iter().position(|x| x == h).unwrap_or(255) as u8;
+            b.extend(HOSTS.iter().map(|h| of(&u.map, h)));
+            b.extend(VHOSTS.iter().map(|h| of(&u.vmap, h)));
+            num(b, u.outs.len() as u64);
+            debug_assert!(u.hi - u.lo < 1 << 32);
+            let mut p = 0;
+            for o in &u.outs { num(b, (*o - p) as u64); p = *o; }
+            num(b, u.traps.len() as u64);
+            let (mut p, mut q, mut m) = (0u32, 0i64, 0u32);
+            for t in &u.traps {
+                let k = (t.pc.wrapping_sub(u.lo) / 4) as i64;
+                let d = k - q;
+                num(b, (t.at - p) as u64);
+                num(b, ((d << 1 ^ d >> 63) as u64) << 4 | ((t.dirty != m) as u64) << 3 | t.fl as u64);
+                if t.dirty != m { num(b, t.dirty as u64); m = t.dirty; }
+                p = t.at;
+                q = k;
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            b.extend_from_slice(&u.dirty_g.to_le_bytes());
+            b.extend_from_slice(&u.dirty_v.to_le_bytes());
+            num(b, u.outs.len() as u64);
+            let mut p = 0;
+            for o in &u.outs { num(b, (*o - p) as u64); p = *o; }
+            num(b, u.traps.len() as u64);
+            let (mut p, mut q) = (0u32, 0i64);
+            for t in &u.traps {
+                let k = (t.pc.wrapping_sub(u.lo) / 4) as i64;
+                let d = k - q;
+                num(b, (t.at - p) as u64);
+                num(b, (d << 1 ^ d >> 63) as u64);
+                p = t.at;
+                q = k;
+            }
         }
         let notes = (b.len() - note as usize) as u16;
         for (g, o) in &u.entries {
@@ -622,17 +854,40 @@ impl Jit {
         self.publish();
         let miss = self.st.miss;
         for r in self.regions.iter().filter(|r| !r.dead) {
-            let mut n = Notes { b: &self.notes, p: r.note as usize + REGS };
+            #[cfg(target_arch = "x86_64")]
+            let skip = REGS;
+            #[cfg(target_arch = "aarch64")]
+            let skip = 8;
+            let mut n = Notes { b: &self.notes, p: r.note as usize + skip };
             let mut o = 0;
             for _ in 0..n.num() {
                 o += n.num() as usize;
-                // reading is for the other side: every page that is touched here counts twice
-                let (p, w) = (self.s.rx + r.at as usize + o - 5, self.s.rw + r.at as usize + o - 5);
-                unsafe {
-                    if *(p as *const u8) != 0xe9 { continue; }
-                    let here = self.s.rx as u64 + (r.at as usize + o) as u64;
-                    let to = here.wrapping_add((((p + 1) as *const i32).read_unaligned()) as i64 as u64);
-                    if is(to.wrapping_sub(self.s.rx as u64) as u32) { *(w as *mut u8) = 0xe8; ((w + 1) as *mut i32).write_unaligned(miss.wrapping_sub(here) as i32); }
+                #[cfg(target_arch = "x86_64")]
+                {
+                    // reading is for the other side: every page that is touched here counts twice
+                    let (p, w) = (self.s.rx + r.at as usize + o - 5, self.s.rw + r.at as usize + o - 5);
+                    unsafe {
+                        if *(p as *const u8) != 0xe9 { continue; }
+                        let here = self.s.rx as u64 + (r.at as usize + o) as u64;
+                        let to = here.wrapping_add((((p + 1) as *const i32).read_unaligned()) as i64 as u64);
+                        if is(to.wrapping_sub(self.s.rx as u64) as u32) { *(w as *mut u8) = 0xe8; ((w + 1) as *mut i32).write_unaligned(miss.wrapping_sub(here) as i32); }
+                    }
+                }
+                #[cfg(target_arch = "aarch64")]
+                {
+                    let (p, w) = (self.s.rx + r.at as usize + o - 4, self.s.rw + r.at as usize + o - 4);
+                    unsafe {
+                        let ins = (p as *const u32).read();
+                        if ins >> 26 != 0x05 { continue; } // not a direct B
+                        let disp = (((ins & 0x03ff_ffff) as i32) << 6 >> 4) as i64;
+                        let here = self.s.rx as u64 + (r.at as usize + o - 4) as u64;
+                        let to = here.wrapping_add(disp as u64);
+                        if is(to.wrapping_sub(self.s.rx as u64) as u32) {
+                            let bl = bl_enc(miss as i64 - here as i64);
+                            (&*(w as *const AtomicU32)).store(bl, Release);
+                            clear_cache(w, p, 4);
+                        }
+                    }
                 }
             }
         }
@@ -678,7 +933,11 @@ fn class(i: u32) -> String { format!("{:08x}", if i >> 25 & 7 == 7 { if i >> 24 
 /// Tests count instructions and not time.
 pub(crate) static mut EXACT: bool = false;
 /// Called by translated code: one instruction that has no translation. Not 0 if something came up.
-extern "sysv64" fn slow(c: *mut Cpu, pc: u64) -> u64 {
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn slow(c: *mut Cpu, pc: u64) -> u64 { slow_inner(c, pc) }
+#[cfg(target_arch = "aarch64")]
+extern "C" fn slow(c: *mut Cpu, pc: u64) -> u64 { slow_inner(c, pc) }
+fn slow_inner(c: *mut Cpu, pc: u64) -> u64 {
     let c = unsafe { &mut *c };
     let i = unsafe { *(pc as usize as *const u32) };
     c.flags_in();
@@ -693,8 +952,14 @@ extern "sysv64" fn slow(c: *mut Cpu, pc: u64) -> u64 {
 }
 impl Cpu {
     /// Flags from where translated code keeps them, and back
+    #[cfg(target_arch = "x86_64")]
     #[inline] fn flags_in(&mut self) { let f = self.jf; self.n = f >> 15 & 1 != 0; self.z = f >> 14 & 1 != 0; self.c = f >> 8 & 1 == 0; self.vf = f & 1 != 0; }
+    #[cfg(target_arch = "x86_64")]
     #[inline] fn flags_out(&mut self) { self.jf = (self.n as u16) << 15 | (self.z as u16) << 14 | (!self.c as u16) << 8 | self.vf as u16; }
+    #[cfg(target_arch = "aarch64")]
+    #[inline] fn flags_in(&mut self) { self.set_nzcv((self.jf as u32) << 16); }
+    #[cfg(target_arch = "aarch64")]
+    #[inline] fn flags_out(&mut self) { self.jf = (self.nzcv() >> 16) as u16; }
 }
 
 /// The interpreter has come to the end of a block: does it go on with the next one? Not if there is a translation of that, or ought to be one, or if
@@ -723,7 +988,10 @@ pub fn run(c: &mut Cpu, n: u32) -> (Stop, u32) {
     c.busy = 0;
     c.left = n as i32;
     let used = |c: &Cpu| (n as i64 - c.left as i64).max(1) as u32;
+    #[cfg(target_arch = "x86_64")]
     let enter: extern "sysv64" fn(*mut Cpu, u64) -> u64 = unsafe { std::mem::transmute(j.st.enter as usize) };
+    #[cfg(target_arch = "aarch64")]
+    let enter: extern "C" fn(*mut Cpu, u64) -> u64 = unsafe { std::mem::transmute(j.st.enter as usize) };
     // a way out that leads to where we go on, and when that was
     let mut link: Option<(usize, u32)> = None;
     // tests count exactly
@@ -805,7 +1073,13 @@ pub fn run(c: &mut Cpu, n: u32) -> (Stop, u32) {
             let _held = lock();
             // (and so is what we have found)
             if when != ALL.era.load(Relaxed) { continue; }
+            #[cfg(target_arch = "x86_64")]
             j.patch(at - 5, 0xe9, to.wrapping_sub(j.s.rx as u64 + at as u64) as i32);
+            #[cfg(target_arch = "aarch64")]
+            {
+                let d = to as i64 - (j.s.rx as u64 + at as u64 - 4) as i64;
+                if fits_b(d) { j.patch(at - 4, 0, d as i32); }
+            }
             j.stats.links += 1;
             j.touch();
             own.inside.store(c, SeqCst);
@@ -854,6 +1128,7 @@ fn mxcsr(f: u32) -> u32 { PLAIN | [0, 2, 1, 3][(f >> 22 & 3) as usize] << 13 | i
 
 /// Nobody could help with a fault: if it happened in translated code, bring the registers of the guest to where they
 /// belong and leave.
+#[cfg(target_arch = "x86_64")]
 pub fn fault(r: &mut Regs) -> bool {
     let c = OWN[me()].inside.load(Relaxed);
     if c.is_null() { return false; }
@@ -922,6 +1197,60 @@ pub fn fault(r: &mut Regs) -> bool {
     r.gp[0] = REDO;
     r.ip = j.st.leave;
     r.flags &= !0x400;
+    true
+}
+#[cfg(target_arch = "aarch64")]
+pub fn fault(r: &mut Regs) -> bool {
+    let c = OWN[me()].inside.load(Relaxed);
+    if c.is_null() { return false; }
+    let c = unsafe { &mut *c };
+    let Some(j) = jit() else { return false };
+    let at = r.pc.wrapping_sub(j.s.rx as u64) as usize;
+    if at >= j.s.len {
+        if c.busy == 0 || c.land.wrapping_sub(r.sp) > 64 << 20 { return false; }
+        j.stats.faults += 1;
+        r.x[LEFT_REG as usize] = c.left as u64;
+        r.x[CPU_REG as usize] = c as *mut Cpu as u64;
+        r.x[0] = STOPPED;
+        r.pc = j.st.fsave; // leave_stopped: Cpu.jf and Cpu.fpcr were already saved by `slow`
+        return true;
+    }
+    let Some(k) = j.region(at) else { return false };
+    let u = &j.regions[k];
+    let off = at as u32 - u.at;
+    let dg = u32::from_le_bytes(j.notes[u.note as usize..u.note as usize + 4].try_into().unwrap());
+    let dv = u32::from_le_bytes(j.notes[u.note as usize + 4..u.note as usize + 8].try_into().unwrap());
+    let mut n = Notes { b: &j.notes, p: u.note as usize + 8 };
+    for _ in 0..n.num() { n.num(); }
+    let (mut p, mut q) = (0u32, 0i64);
+    let mut hit = None;
+    for _ in 0..n.num() {
+        p += n.num() as u32;
+        if p > off { break; }
+        let z = n.num();
+        q += (z >> 1) as i64 ^ -((z & 1) as i64);
+        hit = Some(q);
+    }
+    let Some(q) = hit else { return false };
+    let mut m = dg & DIRECT_MASK;
+    while m != 0 {
+        let g = m.trailing_zeros() as usize;
+        m &= m - 1;
+        c.x[g] = r.x[g];
+    }
+    let mut mv = dv;
+    while mv != 0 {
+        let g = mv.trailing_zeros() as usize;
+        mv &= mv - 1;
+        c.v[g] = unsafe { *r.v.add(g) };
+    }
+    c.left = r.x[LEFT_REG as usize] as i32;
+    c.jf = (r.pstate >> 16) as u16;
+    c.pc = u.lo.wrapping_add((q as u64).wrapping_mul(4));
+    j.stats.traps += 1;
+    r.x[CPU_REG as usize] = c as *mut Cpu as u64;
+    r.x[0] = REDO;
+    r.pc = j.st.leave;
     true
 }
 /// The guest changes the memory in [a, a + n), or gives it back: translations of code in there are not true any more.

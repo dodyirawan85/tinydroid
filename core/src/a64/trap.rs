@@ -11,11 +11,13 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 /// Registers at the place of a fault, those for numbers in the order that the processor gives them.
 #[cfg(target_arch = "x86_64")]
 pub struct Regs { pub gp: [u64; 16], pub ip: u64, pub flags: u64, pub xmm: *const [u64; 2] }
-#[cfg(target_arch = "x86_64")]
+#[cfg(target_arch = "aarch64")]
+pub struct Regs { pub x: [u64; 31], pub sp: u64, pub pc: u64, pub pstate: u64, pub v: *const [u64; 2] }
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use super::jit::{me, HANDS};
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 const HANDS: usize = 1;
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn me() -> usize { 0 }
 /// A place of its own for each thread that runs native code: its number as a hand. Tests run side by side, each one with a first hand of its own.
 #[cfg(not(test))]
@@ -34,10 +36,47 @@ static AT: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
 static LAND: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
 pub fn address() -> u64 { AT[mine()].load(Relaxed) }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const FELL: u64 = 0x6661_6c6c_656e_2121;
 #[cfg(target_arch = "x86_64")]
 extern "sysv64" { fn tinydroid_guard(f: extern "sysv64" fn(u64, u64) -> u64, a: u64, b: u64, save: *const AtomicU64) -> u64; fn tinydroid_guard1(f: extern "C" fn(u64) -> u64, a: u64, b: u64, save: *const AtomicU64) -> u64; fn tinydroid_land(); }
+#[cfg(target_arch = "aarch64")]
+extern "C" { fn tinydroid_guard(f: extern "C" fn(u64, u64) -> u64, a: u64, b: u64, save: *const AtomicU64) -> u64; fn tinydroid_guard1(f: extern "C" fn(u64) -> u64, a: u64, b: u64, save: *const AtomicU64) -> u64; fn tinydroid_land(); }
+#[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
+core::arch::global_asm!(
+    ".globl tinydroid_guard", "tinydroid_guard:",
+    // Keep x18 untouched so the same assembly layout transfers directly to Darwin/macOS.
+    "stp x19, x20, [sp, #-160]!",
+    "stp x21, x22, [sp, #16]",
+    "stp x23, x24, [sp, #32]",
+    "stp x25, x26, [sp, #48]",
+    "stp x27, x28, [sp, #64]",
+    "stp x29, x30, [sp, #80]",
+    "stp d8, d9, [sp, #96]",
+    "stp d10, d11, [sp, #112]",
+    "stp d12, d13, [sp, #128]",
+    "stp d14, d15, [sp, #144]",
+    "mov x19, sp",
+    "str x19, [x3]",
+    "mov x19, x0",
+    "mov x0, x1",
+    "mov x1, x2",
+    "blr x19",
+    ".globl tinydroid_land", "tinydroid_land:",
+    "ldp d14, d15, [sp, #144]",
+    "ldp d12, d13, [sp, #128]",
+    "ldp d10, d11, [sp, #112]",
+    "ldp d8, d9, [sp, #96]",
+    "ldp x29, x30, [sp, #80]",
+    "ldp x27, x28, [sp, #64]",
+    "ldp x25, x26, [sp, #48]",
+    "ldp x23, x24, [sp, #32]",
+    "ldp x21, x22, [sp, #16]",
+    "ldp x19, x20, [sp], #160",
+    "ret",
+    ".globl tinydroid_guard1", "tinydroid_guard1:",
+    "b tinydroid_guard",
+);
 // Windows asks the frames on a stack one after the other, the innermost first. Whoever runs inside of a guard, the driver of a graphics card, say, has had his chance
 // to help himself when it comes to this one (`tinydroid_fell` in the host's win/code.rs). For that it has to know what lies on the stack here.
 #[cfg(all(target_arch = "x86_64", windows))]
@@ -123,6 +162,14 @@ fn held<T>(_k: usize, f: impl FnOnce() -> T) -> Option<T> {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+pub fn guard(f: extern "C" fn(u64, u64) -> u64, a: u64, b: u64) -> Option<u64> {
+    let land = &LAND[mine()];
+    let old = land.load(Relaxed);
+    let r = unsafe { tinydroid_guard(f, a, b, land) };
+    land.store(old, Relaxed);
+    if r == FELL { None } else { Some(r) }
+}
 /// Any function in a guard. What it owns when it falls is lost.
 #[cfg(target_arch = "x86_64")]
 pub fn catch<T>(f: impl FnOnce() -> T) -> Option<T> {
@@ -156,10 +203,39 @@ pub fn method(f: NativeFn, vm: &mut Vm, a: A) -> Option<NRes> {
     land.store(old, Relaxed);
     match r { 0 => Some(Ok(d.4)), 1 => Some(Err(d.5.take().unwrap())), _ => { h.store(n, Relaxed); None } }
 }
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+pub fn catch<T>(f: impl FnOnce() -> T) -> Option<T> {
+    #[repr(C)]
+    struct D<F, T>(Option<F>, Option<T>, usize);
+    #[inline(never)]
+    fn call<T, F: FnOnce() -> T>(f: F, k: usize) -> Option<T> { held(k, f) }
+    extern "C" fn go<T, F: FnOnce() -> T>(d: u64, _: u64) -> u64 { let d = unsafe { &mut *(d as *mut D<F, T>) }; let f = d.0.take().unwrap(); d.1 = call(f, d.2); 0 }
+    let k = mine();
+    let mut d = D(Some(f), None, k);
+    fn of<T, F: FnOnce() -> T>(_: &D<F, T>) -> extern "C" fn(u64, u64) -> u64 { go::<T, F> }
+    let old = HELD[k].load(Relaxed);
+    let r = guard(of(&d), &mut d as *mut _ as u64, 0);
+    HELD[k].store(old, Relaxed);
+    r?;
+    d.1
+}
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub fn method(f: NativeFn, vm: &mut Vm, a: A) -> Option<NRes> {
+    struct D(NativeFn, *mut Vm, A, usize, u64, Option<Trap>);
+    extern "C" fn go(d: u64) -> u64 { let d = unsafe { &mut *(d as *mut D) }; match held(d.3, || (d.0)(unsafe { &mut *d.1 }, d.2)) { Some(Ok(v)) => { d.4 = v; 0 } Some(Err(e)) => { d.5 = Some(e); 1 } None => FELL } }
+    let k = mine();
+    let mut d = D(f, vm, a, k, 0, None);
+    let (land, h) = (&LAND[k], &HELD[k]);
+    let (old, n) = (land.load(Relaxed), h.load(Relaxed));
+    let r = unsafe { tinydroid_guard1(go, &mut d as *mut D as u64, 0, land) };
+    land.store(old, Relaxed);
+    match r { 0 => Some(Ok(d.4)), 1 => Some(Err(d.5.take().unwrap())), _ => { h.store(n, Relaxed); None } }
+}
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[inline(always)]
 pub fn method(f: NativeFn, vm: &mut Vm, a: A) -> Option<NRes> { Some(f(vm, a)) }
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub fn catch<T>(f: impl FnOnce() -> T) -> Option<T> { Some(f()) }
 
 /// Nobody could help with a fault at `a`. True if the registers now lead to where somebody waits for it.
@@ -178,8 +254,57 @@ pub fn fault(r: &mut Regs, a: u64) -> bool {
     true
 }
 
+#[cfg(target_arch = "aarch64")]
+pub fn fault(r: &mut Regs, a: u64) -> bool {
+    let me = mine();
+    if super::jit::fault(r) { AT[me].store(a, Relaxed); return true; }
+    let l = LAND[me].load(Relaxed);
+    if l == 0 || l.wrapping_sub(r.sp) > 64 << 20 { return false; }
+    AT[me].store(a, Relaxed);
+    r.sp = l;
+    r.x[0] = FELL;
+    r.pc = tinydroid_land as usize as u64;
+    true
+}
+
 /// Can these four bytes be read?
 pub fn word(p: u64) -> Option<u32> {
-    if p & 3 != 0 || p.wrapping_sub(0x1000) >= (1 << 47) - 0x1000 { return None; }
+    #[cfg(target_arch = "aarch64")]
+    const TOP: u64 = 1 << 48;
+    #[cfg(not(target_arch = "aarch64"))]
+    const TOP: u64 = 1 << 47;
+    if p & 3 != 0 || p.wrapping_sub(0x1000) >= TOP - 0x1000 { return None; }
     catch(|| unsafe { (p as usize as *const u32).read_volatile() })
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod aarch64_tests {
+    use super::*;
+    use crate::a64::cpu::Cpu;
+
+    #[test]
+    fn word_and_tbi_and_swap_two() {
+        let x: u32 = 0x1234_5678;
+        assert_eq!(word(&x as *const u32 as u64), Some(0x1234_5678));
+        assert_eq!(word(0x0080_0000_0000_0000), None);
+        assert_eq!(word(0), None);
+
+        let mut buf: u64 = 0xdead_beef_cafe_babe;
+        let mut c = Cpu::default();
+        let tagged = (&mut buf as *mut u64 as u64) | 0xb400_0000_0000_0000;
+        assert_eq!(c.ld::<u64>(tagged), 0xdead_beef_cafe_babe);
+        assert!(c.stop.is_none());
+        c.st::<u64>(tagged, 0x0102_0304_0506_0708);
+        assert!(c.stop.is_none());
+        assert_eq!(buf, 0x0102_0304_0506_0708);
+
+        #[repr(align(16))]
+        struct Pair([u64; 2]);
+        let mut p = Pair([11, 22]);
+        let a = &mut p.0 as *mut [u64; 2] as u64;
+        assert_eq!(crate::a64::cpu::swap_two(a, 3, [99, 22], [33, 44]), [11, 22]);
+        assert_eq!(p.0, [11, 22]);
+        assert_eq!(crate::a64::cpu::swap_two(a, 3, [11, 22], [33, 44]), [11, 22]);
+        assert_eq!(p.0, [33, 44]);
+    }
 }

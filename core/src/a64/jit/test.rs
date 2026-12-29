@@ -21,8 +21,16 @@ fn start(less: bool) -> MutexGuard<'static, ()> {
     j.often = 0;
     j.all = true;
     unsafe { EXACT = true; }
-    let v3 = !less && std::arch::is_x86_feature_detected!("avx2");
-    j.has = (v3, v3, v3);
+    #[cfg(target_arch = "x86_64")]
+    {
+        let v3 = !less && std::arch::is_x86_feature_detected!("avx2");
+        j.has = (v3, v3, v3);
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = less;
+        j.has = (true, true, true);
+    }
     crowd(false);
     never();
     j.s.len = USUAL.min(j.all_of);
@@ -182,11 +190,106 @@ fn singles_(less: bool, fpcr: bool, many: bool) {
     // SLOW=1: what has no translation
     if std::env::var("SLOW").is_ok() { let mut v: Vec<u32> = jit().unwrap().slow.keys().copied().collect(); v.sort(); for i in v { println!("slow {i:08x}"); } }
 }
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn review_regressions() {
+    let _g = start(false);
+    let mut l = Lab::new();
+
+    // Critical #1: CMP + RET must preserve NZCV across disp/far indirect dispatch.
+    let target_pc = l.at + 0x40;
+    let code_cmp_ret = [
+        0xf100_0400 | 0x1f, // subs xzr, x0, #1 -> sets N=1, Z=0, C=0, V=0 when x0=0
+        0xd65f_03c0,        // ret (x30 -> target_pc)
+    ];
+    let code_target = [HLT];
+    l.put(&code_cmp_ret);
+    unsafe { *((target_pc) as *mut u32) = code_target[0]; }
+    let mut c = Cpu::default();
+    c.pc = l.at;
+    c.x[0] = 0;
+    c.x[30] = target_pc;
+    let mut a = c.clone();
+    assert_eq!(a.interpret(100).0, Stop::Hle(0));
+    let mut b = c.clone();
+    jit().unwrap().forget(l.at, l.at + 0x100);
+    assert_eq!(run(&mut b, 100).0, Stop::Hle(0));
+    assert_eq!(b.nzcv(), a.nzcv(), "disp/far clobbered NZCV");
+
+    // Critical #2: inter-unit self-recursive BL must yield on budget expiration.
+    let f = [0x9400_0000u32]; // bl . (self)
+    l.put(&f);
+    jit().unwrap().forget(l.at, l.at + 0x100);
+    let mut c = Cpu::default();
+    c.pc = l.at;
+    assert_eq!(run(&mut c, 500).0, Stop::Budget);
+
+    // Important #4: CLREX must clear software Cpu.excl so subsequent STXR returns 1.
+    let clrex_seq = [
+        0xc85f_7c01u32, // ldxr x1, [x0]
+        0xd503_325f,    // clrex
+        0xc803_7c02,    // stxr w3, x2, [x0]
+        HLT,
+    ];
+    let mut cell: u64 = 42;
+    let mut c = Cpu::default();
+    c.pc = l.at;
+    c.x[0] = &mut cell as *mut u64 as u64;
+    c.x[2] = 99;
+    check(&mut l, &c, &clrex_seq, 1000, "clrex");
+
+    // Important #5: RETAA must jump to x30, not 0x0.
+    let retaa_seq = [0xd65f_0bffu32]; // retaa
+    l.put(&retaa_seq);
+    jit().unwrap().forget(l.at, l.at + 0x100);
+    let mut c = Cpu::default();
+    c.pc = l.at;
+    c.x[30] = target_pc;
+    assert_eq!(run(&mut c, 100).0, Stop::Hle(0));
+    assert_eq!(c.pc, target_pc + 4);
+
+    // Important #8: PACIA must stay a no-op like the interpreter (safe on PAC-enabled Darwin).
+    let pacia_seq = [0xdac1_03e0u32, HLT]; // pacia x0, sp
+    let mut c = Cpu::default();
+    c.pc = l.at;
+    c.x[0] = 0x1234_5678_9abc;
+    c.sp = l.base;
+    check(&mut l, &c, &pacia_seq, 1000, "pacia");
+}
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn x18_and_sp_and_tbi_in_jit() {
+    let _g = start(false);
+    let mut l = Lab::new();
+    // Write x18, use sp for stack store/load with pre/post index, and read/write via a TBI-tagged pointer.
+    let w = [
+        0xd28a_acee, // movz x14, #0x5567 -> wait, use x18 directly below
+        0x9100_03f2, // mov x18, sp (reads SP, writes x18)
+        0xd100_43ff, // sub sp, sp, #16
+        0xf900_03f2, // str x18, [sp]
+        0xf940_03e0, // ldr x0, [sp]
+        0x9100_43ff, // add sp, sp, #16
+        0xf940_0022, // ldr x2, [x1] (tagged pointer)
+        0xf900_0023, // str x3, [x1] (tagged pointer)
+        HLT,
+    ];
+    let mut c = Cpu::default();
+    let base_sp = l.base;
+    let mut slot: u64 = 0x1122_3344_5566_7788;
+    let tagged = (&mut slot as *mut u64 as u64) | 0xb400_0000_0000_0000;
+    c.sp = base_sp;
+    c.x[1] = tagged;
+    c.x[3] = 0x99aa_bbcc_ddee_ff00;
+    c.x[18] = 0xdead_beef;
+    check(&mut l, &c, &w, 1000, "x18_sp_tbi");
+}
 #[test]
 fn one_by_one() { singles(false, false); }
 /// The same when several threads of the program may run at the same time
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn one_by_one_in_a_crowd() { singles_(false, false, true); }
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn one_by_one_old_processor() { singles(true, false); }
 #[test]
@@ -224,6 +327,7 @@ fn pieces(less: bool, late: bool) {
 }
 #[test]
 fn programs() { pieces(false, false); }
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn programs_old_processor() { pieces(true, false); }
 #[test]
@@ -415,6 +519,7 @@ fn changes() {
 }
 
 /// Threads that do the same things to the same memory at the same time, each in its own thread of this computer, half of them interpreted: nothing gets lost.
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn a_crowd() {
     let _g = start(false);
@@ -465,6 +570,7 @@ fn a_crowd() {
     crowd(false);
 }
 /// Code that was made while one thread ran is right for several as soon as they come, and for one again when they go; and they may come and go often.
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn a_crowd_that_comes_and_goes() {
     let _g = start(false);
@@ -497,6 +603,7 @@ fn a_crowd_that_comes_and_goes() {
     assert_eq!(jit().unwrap().stats.gone, gone);
 }
 /// Somebody throws code away while others run it.
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn a_crowd_and_changes() {
     let _g = start(false);
@@ -526,6 +633,7 @@ fn a_crowd_and_changes() {
 }
 /// Several at once, and most of it is interpreted from one block to the next, while one of them says all the time that it has written code, and somebody
 /// throws everything away: nobody waits for ever, and what they make is right.
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn a_crowd_that_strolls() {
     let _g = start(false);
@@ -618,10 +726,16 @@ fn round_and_round(hands: usize, often: u32) {
         let (a, e) = (u.at as usize, (u.at + u.len) as usize);
         assert!(if k < split { a >= free && e <= j.s.len } else { e <= top } && top <= free);
         assert_eq!((j.region(a), j.region(e - 1)), (Some(k), Some(k)));
+        #[cfg(target_arch = "x86_64")]
         let mut n = Notes { b: &j.notes, p: u.note as usize + REGS };
+        #[cfg(target_arch = "aarch64")]
+        let mut n = Notes { b: &j.notes, p: u.note as usize + 8 };
         for _ in 0..n.num() { n.num(); }
         // (with other changed registers than at the place before, there is a third one)
+        #[cfg(target_arch = "x86_64")]
         for _ in 0..n.num() { n.num(); if n.num() >> 3 & 1 != 0 { n.num(); } }
+        #[cfg(target_arch = "aarch64")]
+        for _ in 0..n.num() { n.num(); n.num(); }
         assert_eq!(n.p, u.note as usize + u.notes as usize);
     }
     invalidate(at, code.len() as u64 * 4);
@@ -632,8 +746,10 @@ fn round_and_round(hands: usize, often: u32) {
 fn little_room() { round_and_round(1, 0); }
 #[test]
 fn little_room_and_warming_up() { round_and_round(1, 3); }
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn little_room_for_a_crowd() { round_and_round(4, 0); }
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn little_room_for_a_crowd_that_strolls() { round_and_round(4, 5); }
 /// Which instructions of a library are left to the interpreter? CODE=<file with the bytes of its .text>; each kind once, with how often it is there.

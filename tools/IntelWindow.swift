@@ -329,7 +329,16 @@ final class Screen: NSView, NSWindowDelegate {
     func tap(_ k: Int) { send("k 0 \(k) 0"); send("k 1 \(k) 0") }
     @objc func turnScreen() { send("turn") }
     @objc func reconnect() { files = []; file = nil; window?.subtitle = ""; socket?.cancel(); sheets = []; front = -1; connect() }
+    static func pasted(_ b: NSPasteboard) -> String? {
+        guard let t = b.string(forType: .string), !t.isEmpty else { return nil }
+        return "x " + t
+    }
+    func paste() { if let m = Screen.pasted(.general) { send(m) } }
     override func keyDown(with e: NSEvent) {
+        if e.modifierFlags.intersection([.control, .option, .command]) == .command, e.charactersIgnoringModifiers?.lowercased() == "v" {
+            if !e.isARepeat { paste() }
+            return
+        }
         if let k = [53:4,36:66,51:67,48:61,123:21,124:22,125:20,126:19][Int(e.keyCode)] { tap(k) }
         else if !e.modifierFlags.contains(.command), let text = e.characters { send("x "+text) }
     }
@@ -382,6 +391,12 @@ if CommandLine.arguments.contains("--test") {
     let (one, none, two) = (Screen.order([some[0],some[1]]), Screen.order([dir]), Screen.order(some))
     try! FileManager.default.removeItem(at:dir)
     precondition(one == [some[1],some[0]] && none == nil && two == nil)
+    let board = NSPasteboard.withUniqueName()
+    board.declareTypes([.string], owner:nil)
+    board.setString("hello world",forType:.string)
+    precondition(Screen.pasted(board) == "x hello world")
+    board.clearContents()
+    precondition(Screen.pasted(board) == nil)
     print("Frame tests OK"); exit(0)
 }
 app.setActivationPolicy(.regular)

@@ -24,8 +24,7 @@ final class Screen: NSView, NSWindowDelegate {
     }()
     deinit { if let shared { munmap(shared,16 << 20) } }
     var sharedFrames = 0
-    let audio = AVAudioEngine(), player = AVAudioPlayerNode()
-    let format = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2)!
+    var audio: AVAudioEngine?, player: AVAudioPlayerNode?, format: AVAudioFormat?
     var queued = 0
     override var acceptsFirstResponder: Bool { true }
     override var isFlipped: Bool { true }
@@ -89,7 +88,7 @@ final class Screen: NSView, NSWindowDelegate {
         socket = s
         s.resume()
         receive(s)
-        if audio.isRunning { send("sound") }
+        send("sound")
     }
     func receive(_ s: URLSessionWebSocketTask) {
         s.receive { result in DispatchQueue.main.async {
@@ -165,7 +164,31 @@ final class Screen: NSView, NSWindowDelegate {
         put(l)
         return true
     }
+    // The engine takes memory and processor time, so it exists only while something is heard.
+    var heard = 0, deaf = false
+    func listen() -> Bool {
+        if let a = audio, a.isRunning { return true }
+        if deaf { return false }
+        if audio == nil {
+            let a = AVAudioEngine(), p = AVAudioPlayerNode(), f = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2)!
+            a.attach(p)
+            a.connect(p,to:a.mainMixerNode,format:f)
+            audio = a; player = p; format = f
+        }
+        do { try audio!.start(); player!.play(); return true }
+        catch { NSLog("Audio: %@",error.localizedDescription); deaf = true; audio = nil; player = nil; format = nil; return false }
+    }
+    func quiet() {
+        let last = heard
+        DispatchQueue.main.asyncAfter(deadline:.now()+2) { [weak self] in
+            guard let self, self.heard == last, self.queued == 0 else { return }
+            self.player?.stop()
+            self.audio?.stop()
+            self.audio = nil; self.player = nil; self.format = nil
+        }
+    }
     func sound(_ d: Data) {
+        guard listen(), let format, let player else { return }
         let n = (d.count-4)/4
         guard n > 0, n <= 48000, queued < 9600, let b = AVAudioPCMBuffer(pcmFormat:format, frameCapacity:UInt32(n)) else { return }
         b.frameLength = UInt32(n)
@@ -177,7 +200,8 @@ final class Screen: NSView, NSWindowDelegate {
             }
         }
         queued += n
-        player.scheduleBuffer(b) { DispatchQueue.main.async { self.queued -= n } }
+        heard += 1
+        player.scheduleBuffer(b) { DispatchQueue.main.async { [weak self] in guard let self else { return }; self.queued -= n; if self.queued == 0 { self.quiet() } } }
     }
     func frameData(_ d: Data) -> Bool {
         guard d.count >= 12, d.count%4 == 0 else { return false }
@@ -354,9 +378,6 @@ for (title,shortcut,action,code) in [("Back","[",#selector(Screen.key(_:)),4),("
     item.tag = code
 }
 app.mainMenu = menu
-screen.audio.attach(screen.player)
-screen.audio.connect(screen.player,to:screen.audio.mainMixerNode,format:screen.format)
-do { try screen.audio.start(); screen.player.play() } catch { NSLog("Audio: %@",error.localizedDescription) }
 screen.connect()
 app.activate(ignoringOtherApps:true)
 app.run()

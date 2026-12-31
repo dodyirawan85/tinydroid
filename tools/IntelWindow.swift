@@ -44,6 +44,26 @@ final class Screen: NSView, NSWindowDelegate {
         wantsLayer = true
     }
     required init?(coder: NSCoder) { nil }
+    static func shapeSize(_ w: Int, _ h: Int, from old: (Int, Int), content: NSSize, room: NSSize) -> NSSize {
+        guard w > 0, h > 0, room.width > 0, room.height > 0 else { return content }
+        // Keep the same scale when the device turns; on the first frame the current height says how tall it may be.
+        let zoom = old.0 > 0 && old.1 > 0 ? min(content.width/CGFloat(old.0), content.height/CGFloat(old.1)) : content.height/CGFloat(h)
+        let k = min(zoom, room.width*0.9/CGFloat(w), room.height*0.85/CGFloat(h))
+        return NSSize(width:max(1,(CGFloat(w)*k).rounded()), height:max(1,(CGFloat(h)*k).rounded()))
+    }
+    func shape(_ w: Int, _ h: Int, from old: (Int, Int)) {
+        guard let window else { return }
+        let room = (window.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x:0,y:0,width:1440,height:900)
+        let size = Screen.shapeSize(w,h,from:old,content:window.contentRect(forFrameRect:window.frame).size,room:room.size)
+        let before = window.frame
+        window.setContentSize(size)
+        window.contentAspectRatio = NSSize(width:w,height:h)
+        // Around the same center, as far as the screen allows
+        let after = window.frame
+        let x = min(max(before.midX-after.width/2,room.minX),room.maxX-after.width)
+        let y = min(max(before.midY-after.height/2,room.minY),room.maxY-after.height)
+        window.setFrameOrigin(NSPoint(x:x,y:y))
+    }
     // A surface that can be written to, with everything in it that the one in front has. The window server may still read the last one: then there is a third.
     func back() -> Int? {
         var i = sheets.indices.first { $0 != front && !sheets[$0].s.isInUse }
@@ -210,8 +230,10 @@ final class Screen: NSView, NSWindowDelegate {
             let w = Int(h[0]), height = Int(h[1]), x = Int(h[2]), y = Int(h[3]), width = Int(h[4]), rows = Int(h[5])
             guard w > 0, height > 0, w*height <= 16777216, x+width <= w, y+rows <= height else { return false }
             if Int(size.width) != w || Int(size.height) != height || front < 0 {
+                let old = (Int(size.width), Int(size.height))
                 sheets = []; front = -1
                 size = NSSize(width:w,height:height)
+                shape(w,height,from:old)
                 window?.title = "Tinydroid · Intel   \(w) × \(height)"
                 NSLog("Frame %dx%d",w,height)
             }
@@ -329,6 +351,13 @@ if CommandLine.arguments.contains("--test") {
     precondition(!screen.frameData(packet([0x10003,0,0x10003,0x80000003])))
     screen.frame = NSRect(x:0,y:0,width:600,height:400)
     precondition(screen.area == NSRect(x:0,y:100,width:600,height:200))
+    let room = NSSize(width:2056,height:1218)
+    let upright = Screen.shapeSize(720,1280,from:(0,0),content:NSSize(width:465,height:1035),room:room)
+    precondition(upright == NSSize(width:582,height:1035))
+    let sideways = Screen.shapeSize(1280,720,from:(720,1280),content:upright,room:room)
+    precondition(sideways == NSSize(width:1035,height:582))
+    precondition(Screen.shapeSize(720,1280,from:(1280,720),content:sideways,room:room) == upright)
+    precondition(Screen.shapeSize(1280,720,from:(720,1280),content:upright,room:NSSize(width:1000,height:800)) == NSSize(width:900,height:506))
     precondition(screen.frameData(packet([0x20002,0,0x20002,0x80000002,1,2,0x80000002,3,4])))
     precondition(dot(1,1) == 4)
     precondition(screen.frameData(packet([0x20002,0x10001,0x10001,0x80000001,9])))

@@ -132,15 +132,21 @@ final class Screen: NSView, NSWindowDelegate, NSApplicationDelegate {
         let y = min(max(before.midY - after.height / 2, room.minY), room.maxY - after.height)
         window.setFrameOrigin(NSPoint(x: x, y: y))
     }
-    // A surface that can be written to, with everything in it that the one in front has. The window server may still read the last one: then there is a third.
+    // A surface that can be written to, with everything in it that the one in front has. There are two: the window server may still read the one that is not in front, and then this waits a moment for it instead of taking another few megabytes.
     func back() -> Int? {
         var i = sheets.indices.first { $0 != front && !sheets[$0].s.isInUse }
-        if i == nil && sheets.count < 3 {
-            guard let s = IOSurface(properties: [.width: Int(size.width), .height: Int(size.height), .bytesPerElement: 4, .pixelFormat: kCVPixelFormatType_32BGRA]) else { return nil }
-            sheets.append(Sheet(s: s, old: NSRect(origin: .zero, size: size)))
-            i = sheets.count - 1
+        if i == nil {
+            if sheets.count < 2 {
+                guard let s = IOSurface(properties: [.width: Int(size.width), .height: Int(size.height), .bytesPerElement: 4, .pixelFormat: kCVPixelFormatType_32BGRA]) else { return nil }
+                sheets.append(Sheet(s: s, old: NSRect(origin: .zero, size: size)))
+                i = sheets.count - 1
+            } else if let k = sheets.indices.first(where: { $0 != front }) {
+                var spins = 0
+                while sheets[k].s.isInUse && spins < 500 { usleep(200); spins += 1 }
+                i = k
+            }
         }
-        guard let i = i ?? sheets.indices.first(where: { $0 != front }) else { return nil }
+        guard let i else { return nil }
         let to = sheets[i].s, r = sheets[i].old
         to.lock(options: [], seed: nil)
         if front >= 0, !r.isEmpty {
@@ -477,6 +483,7 @@ if CommandLine.arguments.contains("--test") {
     }
     // What is broken off does not get in front.
     precondition(!screen.frameData(header(2, 2, 1, 1, 2, 1)) && dot(0, 0) == want[0])
+    precondition(screen.sheets.count == 2)
     // 3:1 picture in a 3:2 view: centered and full of width
     screen.frame = NSRect(x: 0, y: 0, width: 600, height: 400)
     precondition(screen.frameData(header(3, 1, 0, 0, 3, 1)))

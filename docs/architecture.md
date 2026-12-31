@@ -428,5 +428,5 @@ The program for Macs has the same core and both translators. These things are di
 - **The lowest 4 GB of addresses belong to nobody.** Programs that are linked for a fixed address there, such as some that Go makes, do not start.
 - **The claim of the device** is a lock on `/dev/null` (`one.rs`), because there is no `/dev/full`.
 - **Files.** The usual file system of macOS takes `a` and `A` for the same name. An app that has both in one folder finds one of them.
-- **The window.** It is AppKit in a process of its own (`tools/TinyDroidWindow.swift`); `mac/screen.rs` is the device's side. The picture lies in 16 MiB that both open; a socketpair carries touches, keys, audio, titles, the menu and frame notices. `--serve` is only for the browser.
+- **The window.** It is AppKit in a process of its own (`tools/TinyDroidWindow.swift`); `mac/screen.rs` is the device's side. The picture lies in 16 MiB that both open; a socketpair carries touches, keys, audio, titles, the shared menu and frame notices. `--serve` is only for the browser.
 - The optional ANGLE libraries provide OpenGL ES through Metal. Otherwise the core draws everything. The browser receives no addresses from the app.

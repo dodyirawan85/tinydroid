@@ -4,7 +4,7 @@
 use super::frame::{self, Frame};
 use super::sock::{self, Sock};
 use crate::serve::{self, Front};
-use super::ui::{self, Command};
+use crate::ui::{self, Command};
 use tinydroid_core::gfx::geom::IRect;
 use tinydroid_core::machine::Machine;
 use tinydroid_core::tr;
@@ -133,7 +133,7 @@ fn start() -> Result<(Link, Frame, (i32, i32), bool), String> {
 }
 
 fn short(c: Command) -> (String, String) {
-    match ui::shortcut(c) {
+    match ui::shortcut(c, ui::Platform::Mac) {
         Some(s) => { let mut m = String::new(); if s.primary { m.push('p'); } if s.control { m.push('c'); } if s.shift { m.push('s'); } if s.alt { m.push('a'); } (s.key.into(), m) }
         None => (String::new(), String::new()),
     }

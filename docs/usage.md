@@ -140,7 +140,7 @@ Tinydroid speaks the language of the computer if it knows it, and otherwise Engl
 
 The rate can be dynamic, which is about 60, or 30, 60, 90 or 120 frames per second. A frame is only drawn when something has changed. On Windows the rate goes with the monitor: 120 on a 60 Hz monitor gives 60, dynamic on a 144 Hz monitor gives 72.
 
-Set it in Settings, with the FPS button of the window on Windows, in the Options menu on macOS, or through adb:
+Set it in Settings, in the Options menu of the window on Windows and macOS, or through adb:
 
     adb shell settings put system peak_refresh_rate 120
 
@@ -156,6 +156,7 @@ The device turns when an app asks for it. Rotation and full screen are remembere
 |---|---|
 | F11, Alt+Enter | full screen; the buttons appear when the mouse touches the lower edge |
 | Ctrl+R | turn the device |
+| Ctrl+O | choose a file |
 | F10 | show the frame rate |
 | Ctrl+V | paste text |
 | Ctrl+Shift+F9 | what the keys do in this game (see below) |

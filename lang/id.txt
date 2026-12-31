@@ -940,9 +940,6 @@ Mode game nyala
 Game mode: off
 Mode game mati
 
-Rotate screen
-Putar layar
-
 # (in the title of the window)
 game mode
 mode game

@@ -18,7 +18,6 @@ pub mod real;
 pub mod sock;
 pub mod screen;
 pub mod sys;
-mod ui;
 pub use both::*;
 use std::os::fd::AsRawFd;
 

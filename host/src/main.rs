@@ -35,6 +35,7 @@ mod os;
 mod os;
 mod roam;
 mod serve;
+mod ui;
 mod web;
 mod card;
 mod vault; mod tally;

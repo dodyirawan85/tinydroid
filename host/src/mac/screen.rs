@@ -99,6 +99,8 @@ fn start() -> Result<(Link, Frame, (i32, i32), bool), String> {
     let mut sv = [0i32; 2];
     if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) } != 0 { unsafe { libc::close(cfd); } return Err("no socket for the window".into()); }
     cloexec(sv[1], false);
+    // the window must not keep our end, or it never hears that we are gone
+    cloexec(sv[0], true);
     let on = 1i32;
     for fd in sv { unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_NOSIGPIPE, &on as *const _ as *const _, 4); } }
     let p = helper().ok_or_else(|| "TinyDroidWindow is not beside the program: xcrun swiftc -O tools/TinyDroidWindow.swift -o target/release/TinyDroidWindow".to_string())?;

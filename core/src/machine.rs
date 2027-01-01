@@ -418,19 +418,23 @@ impl Machine {
     pub fn cooled(&self) -> u64 { self.keep.cold }
     pub fn kept(&mut self) -> (u32, u64, u64) { (self.keep.count, self.keep.ns, std::mem::take(&mut self.keep.peak)) }
     /// 0 down, 1 up, 2 move, 3 cancel. The hands of a person: those of a program are in robot.rs
-    pub fn touch(&mut self, action: i32, x: f32, y: f32) {
+    pub fn touch(&mut self, action: i32, x: f32, y: f32) { self.finger(action, 0, x, y); }
+    /// The same for a finger with a number of its own: keys of games start at 1, and a trackpad gesture uses two higher ones
+    pub fn finger(&mut self, action: i32, who: i32, x: f32, y: f32) {
         let now = self.vm.host.now();
         if action == 0 { wake(&mut self.vm, now); }
         self.vm.ext.fw.pulse.hand = now;
         // a finger on the status bar pulls down what is there, if there is something; the app hears nothing of it
-        if action == 0 { let u = &self.vm.ext.fw.ui; self.pull = u.bar != 0 && u.notes > 0 && y < crate::fw::sysui::bar_h(&self.vm) as f32; }
-        if self.pull { if action == 1 { self.tell("Ltinydroid/Notes;", "open(Ljava/lang/String;)V", ""); } return; }
-        if let Some(c) = &mut self.vm.ext.fw.pulse.cost { if c.touch == 0 { c.touch = now; } }
-        let ms = (now / 1_000_000) as i64;
-        // a screen of glass goes on saying where a finger is that rests, a mouse is silent: without a word the app would think that it is still under way
-        if action == 1 && self.went != 0 && ms >= self.went + 40 { crate::fw::input::inject(&mut self.vm, InputEv { action: 2, x, y, time: now as i64, key: 0, meta: 0 }); }
-        self.went = if action == 2 { ms } else { 0 };
-        crate::fw::input::inject(&mut self.vm, InputEv { action, x, y, time: now as i64, key: 0, meta: 0 });
+        if action == 0 && who == 0 { let u = &self.vm.ext.fw.ui; self.pull = u.bar != 0 && u.notes > 0 && y < crate::fw::sysui::bar_h(&self.vm) as f32; }
+        if self.pull { if action == 1 && who == 0 { self.tell("Ltinydroid/Notes;", "open(Ljava/lang/String;)V", ""); } return; }
+        if who == 0 {
+            if let Some(c) = &mut self.vm.ext.fw.pulse.cost { if c.touch == 0 { c.touch = now; } }
+            let ms = (now / 1_000_000) as i64;
+            // a screen of glass goes on saying where a finger is that rests, a mouse is silent: without a word the app would think that it is still under way
+            if action == 1 && self.went != 0 && ms >= self.went + 40 { crate::fw::input::inject(&mut self.vm, InputEv { action: 2, x, y, time: now as i64, key: 0, meta: 0 }); }
+            self.went = if action == 2 { ms } else { 0 };
+        }
+        crate::fw::input::inject(&mut self.vm, InputEv { action, x, y, time: now as i64, key: 0, meta: who });
     }
     /// The wheel of a mouse was turned over this point, or two fingers moved on a touchpad: go on by so much. `notch`: it comes in big steps.
     pub fn wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32, notch: bool) {

@@ -162,6 +162,7 @@ The device turns when an app asks for it. Rotation and full screen are remembere
 | Esc, right mouse button | Back |
 | Arrows, Enter | on the home screen: go to an app and open it; hold Enter for its menu |
 | Wheel | scroll |
+| Pinch, rotate on a Mac trackpad | zoom and rotate in an app, as two fingers |
 
 The keyboard types into the text field that has the focus. If there is none, apps get the keys themselves, which games use (arrows, WASD, Space, Enter). On a Mac, Command takes the place of Ctrl: Command-[ for Back, Command-1 for Home, Command-O for Open APK, Command-R for Rotate, Control-Command-F for full screen and Command-V to paste.
 

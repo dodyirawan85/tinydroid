@@ -250,7 +250,7 @@ impl Front for Screen {
             match k {
                 "ok" => self.busy = self.busy.saturating_sub(1),
                 "sound" => self.sound = true,
-                "t" => { let v = nums(rest); if v.len() >= 3 { m.touch(v[0] as i32, v[1], v[2]); } }
+                "t" => { let v = nums(rest); if v.len() >= 3 { let who = if v.len() > 3 { v[3] as i32 } else { 0 }; m.finger(v[0] as i32, who, v[1], v[2]); } }
                 "w" => { let v = nums(rest); if v.len() >= 5 { m.wheel(v[0], v[1], v[2], v[3], v[4] != 0.); } }
                 "k" => { let v = nums(rest); if v.len() >= 3 { m.key(v[0] as i32, v[1] as i32, v[2] as i32); } }
                 "x" if !rest.is_empty() => m.text(rest),

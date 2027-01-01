@@ -318,13 +318,69 @@ final class Screen: NSView, NSWindowDelegate, NSApplicationDelegate {
             return true
         }
     }
-    func point(_ event: NSEvent) -> String? {
+    func devicePoint(_ event: NSEvent) -> (CGFloat, CGFloat)? {
         guard front >= 0, area.width > 0 else { return nil }
         let p = convert(event.locationInWindow, from: nil)
-        let x = max(0, min(Int(size.width) - 1, Int((p.x - area.minX) * size.width / area.width)))
-        let y = max(0, min(Int(size.height) - 1, Int((p.y - area.minY) * size.height / area.height)))
-        return "\(x) \(y)"
+        let x = (p.x - area.minX) * size.width / area.width
+        let y = (p.y - area.minY) * size.height / area.height
+        return (max(0, min(size.width - 1, x)), max(0, min(size.height - 1, y)))
     }
+    func point(_ event: NSEvent) -> String? {
+        guard let (x, y) = devicePoint(event) else { return nil }
+        return "\(Int(x)) \(Int(y))"
+    }
+    // Trackpad gestures are two fingers on the device; the app sees them as pointer-down, moves and pointer-up of two fingers.
+    let gestureIds = (1001, 1002)
+    var gestureFingers: (center: (CGFloat, CGFloat), sep: CGFloat, angle: CGFloat)?
+    static func fingerPoints(center: (CGFloat, CGFloat), sep: CGFloat, angle: CGFloat, size: NSSize) -> ((CGFloat, CGFloat), (CGFloat, CGFloat)) {
+        let vx = cos(angle) * sep / 2, vy = sin(angle) * sep / 2
+        let ex = abs(vx), ey = abs(vy)
+        // keep the span instead of squeezing it at the edge of the picture
+        let cx = max(ex, min(size.width - 1 - ex, center.0))
+        let cy = max(ey, min(size.height - 1 - ey, center.1))
+        return ((cx - vx, cy - vy), (cx + vx, cy + vy))
+    }
+    func sendFinger(_ who: Int, _ action: Int, _ p: (CGFloat, CGFloat)) {
+        send("t \(action) \(Int(p.0.rounded())) \(Int(p.1.rounded())) \(who)")
+    }
+    func twoFingers(_ event: NSEvent, scale: CGFloat, turn: CGFloat) {
+        let phase = event.phase
+        if phase == .ended || phase == .cancelled {
+            if let g = gestureFingers {
+                let (a, b) = Screen.fingerPoints(center: g.center, sep: g.sep, angle: g.angle, size: size)
+                sendFinger(gestureIds.0, 1, a)
+                sendFinger(gestureIds.1, 1, b)
+                gestureFingers = nil
+            }
+            return
+        }
+        if gestureFingers == nil {
+            // Android starts a pinch only when the two fingers are at least 27 mm apart; start at about 70 mm on a usual phone.
+            guard phase == .began || phase == .changed, !pressed, let p = devicePoint(event) else { return }
+            let sep = max(8, hypot(size.width, size.height) * 0.6)
+            let angle = atan2(size.height, size.width)
+            gestureFingers = (p, sep, angle)
+            let (a, b) = Screen.fingerPoints(center: p, sep: sep, angle: angle, size: size)
+            sendFinger(gestureIds.0, 0, a)
+            sendFinger(gestureIds.1, 0, b)
+            if phase == .began { return }
+        }
+        guard var g = gestureFingers else { return }
+        if let p = devicePoint(event) { g.center = p }
+        let ax = abs(cos(g.angle)), ay = abs(sin(g.angle))
+        let across = ax > 0.001 ? size.width * 0.96 / ax : CGFloat.greatestFiniteMagnitude
+        let down = ay > 0.001 ? size.height * 0.96 / ay : CGFloat.greatestFiniteMagnitude
+        let high = max(8, min(across, down))
+        let low = max(8, min(size.width, size.height) * 0.2)
+        g.sep = max(low, min(high, g.sep * max(0.05, scale)))
+        g.angle += turn
+        gestureFingers = g
+        let (a, b) = Screen.fingerPoints(center: g.center, sep: g.sep, angle: g.angle, size: size)
+        sendFinger(gestureIds.0, 2, a)
+        sendFinger(gestureIds.1, 2, b)
+    }
+    override func magnify(with e: NSEvent) { twoFingers(e, scale: 1 + e.magnification, turn: 0) }
+    override func rotate(with e: NSEvent) { twoFingers(e, scale: 1, turn: -CGFloat(e.rotation) * .pi / 180) }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func rightMouseDown(with event: NSEvent) { tap(4) }
     var pressed = false
@@ -353,6 +409,7 @@ final class Screen: NSView, NSWindowDelegate, NSApplicationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { if self.gesture == id { self.finishTouch() } }
     }
     override func scrollWheel(with e: NSEvent) {
+        if gestureFingers != nil { return }
         let scale: CGFloat = e.hasPreciseScrollingDeltas ? 1.4 : 46
         if let p = point(e) { send("w \(p) \(scale * e.scrollingDeltaX) \(scale * e.scrollingDeltaY) 0") }
     }
@@ -495,6 +552,12 @@ if CommandLine.arguments.contains("--test") {
     precondition(sideways == NSSize(width: 1035, height: 582))
     precondition(Screen.shapeSize(720, 1280, from: (1280, 720), content: sideways, room: room) == upright)
     precondition(Screen.shapeSize(1280, 720, from: (720, 1280), content: upright, room: NSSize(width: 1000, height: 800)) == NSSize(width: 900, height: 506))
+    let f0 = Screen.fingerPoints(center: (100, 200), sep: 40, angle: 0, size: NSSize(width: 720, height: 1280))
+    precondition(f0.0 == (80, 200) && f0.1 == (120, 200))
+    let f1 = Screen.fingerPoints(center: (100, 200), sep: 40, angle: .pi / 2, size: NSSize(width: 720, height: 1280))
+    precondition(abs(f1.0.0 - 100) < 0.001 && abs(f1.0.1 - 180) < 0.001 && abs(f1.1.1 - 220) < 0.001)
+    let f2 = Screen.fingerPoints(center: (5, 5), sep: 40, angle: 0, size: NSSize(width: 720, height: 1280))
+    precondition(f2.0.0 == 0 && f2.1.0 == 40)
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("tinydroid-\(getpid())")
     try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     let some = ["a.APK", "b.txt", "c.xapk"].map { dir.appendingPathComponent($0) }

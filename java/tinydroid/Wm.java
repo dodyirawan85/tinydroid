@@ -395,8 +395,8 @@ public abstract class Wm extends IWindowManager.Stub {
         Wm w = get();
         long now = System.nanoTime();
         if (!w.wheels) {
-            // there is a finger already
-            if (w.touch != null) return;
+            // there is a finger already, or nothing to go: a touchpad says so when two fingers rest on it and when they leave, and one that comes down and lifts would be a tap
+            if (w.touch != null || dx == 0 && dy == 0) return;
             input(0, x, y, now, 0, 0);
             if (w.touch == null) return;
             w.wheels = true;

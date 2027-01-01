@@ -7,7 +7,7 @@ import IOSurface
 // Writing and reading are on queues of their own, so neither waits for the other.
 final class Link {
     let fd: Int32
-    private static let writeQ = DispatchQueue(label: "tinydroid.link.write")
+    static let writeQ = DispatchQueue(label: "tinydroid.link.write")
     private static let readQ = DispatchQueue(label: "tinydroid.link.read")
     init(fd: Int32) { self.fd = fd }
 
@@ -343,44 +343,58 @@ final class Screen: NSView, NSWindowDelegate, NSApplicationDelegate {
     func sendFinger(_ who: Int, _ action: Int, _ p: (CGFloat, CGFloat)) {
         send("t \(action) \(Int(p.0.rounded())) \(Int(p.1.rounded())) \(who)")
     }
-    func twoFingers(_ event: NSEvent, scale: CGFloat, turn: CGFloat) {
-        let phase = event.phase
+    enum Gesture { case zoom, turn }
+    // Which gestures are under way, and how far they went before a finger came down
+    var gestures: Set<Gesture> = [], grown: CGFloat = 1, turned: CGFloat = 0
+    func twoFingers(_ what: Gesture, _ phase: NSEvent.Phase, at: (CGFloat, CGFloat)?, scale: CGFloat, turn: CGFloat) {
         if phase == .ended || phase == .cancelled {
+            gestures.remove(what)
+            // a pinch and a turn are one movement of the same fingers: they lift when both are over
+            if !gestures.isEmpty { return }
             if let g = gestureFingers {
                 let (a, b) = Screen.fingerPoints(center: g.center, sep: g.sep, angle: g.angle, size: size)
                 sendFinger(gestureIds.0, 1, a)
                 sendFinger(gestureIds.1, 1, b)
                 gestureFingers = nil
             }
+            (grown, turned) = (1, 0)
             return
         }
+        guard phase == .began || phase == .changed else { return }
+        gestures.insert(what)
+        var (scale, turn) = (max(0.05, scale), turn)
         if gestureFingers == nil {
+            // While two fingers scroll, a Mac now and then takes them for a pinch or a turn for a moment. Fingers that come down and lift at the same place would be a tap,
+            // so they come when it has gone further than a tap may, and then make up for it.
+            grown *= scale; turned += turn
+            guard abs(log(grown)) > 0.06 || abs(turned) > 0.07, !pressed, let p = at else { return }
+            (scale, turn) = (grown, turned)
             // Android starts a pinch only when the two fingers are at least 27 mm apart; start at about 70 mm on a usual phone.
-            guard phase == .began || phase == .changed, !pressed, let p = devicePoint(event) else { return }
             let sep = max(8, hypot(size.width, size.height) * 0.6)
             let angle = atan2(size.height, size.width)
-            gestureFingers = (p, sep, angle)
-            let (a, b) = Screen.fingerPoints(center: p, sep: sep, angle: angle, size: size)
+            // both have room to move, also next to an edge
+            func inside(_ v: CGFloat, _ all: CGFloat) -> CGFloat { max(all * 0.36, min(all * 0.64, v)) }
+            let g = (center: (inside(p.0, size.width), inside(p.1, size.height)), sep: sep, angle: angle)
+            gestureFingers = g
+            let (a, b) = Screen.fingerPoints(center: g.center, sep: sep, angle: angle, size: size)
             sendFinger(gestureIds.0, 0, a)
             sendFinger(gestureIds.1, 0, b)
-            if phase == .began { return }
         }
         guard var g = gestureFingers else { return }
-        if let p = devicePoint(event) { g.center = p }
         let ax = abs(cos(g.angle)), ay = abs(sin(g.angle))
         let across = ax > 0.001 ? size.width * 0.96 / ax : CGFloat.greatestFiniteMagnitude
         let down = ay > 0.001 ? size.height * 0.96 / ay : CGFloat.greatestFiniteMagnitude
         let high = max(8, min(across, down))
         let low = max(8, min(size.width, size.height) * 0.2)
-        g.sep = max(low, min(high, g.sep * max(0.05, scale)))
+        g.sep = max(low, min(high, g.sep * scale))
         g.angle += turn
         gestureFingers = g
         let (a, b) = Screen.fingerPoints(center: g.center, sep: g.sep, angle: g.angle, size: size)
         sendFinger(gestureIds.0, 2, a)
         sendFinger(gestureIds.1, 2, b)
     }
-    override func magnify(with e: NSEvent) { twoFingers(e, scale: 1 + e.magnification, turn: 0) }
-    override func rotate(with e: NSEvent) { twoFingers(e, scale: 1, turn: -CGFloat(e.rotation) * .pi / 180) }
+    override func magnify(with e: NSEvent) { twoFingers(.zoom, e.phase, at: devicePoint(e), scale: 1 + e.magnification, turn: 0) }
+    override func rotate(with e: NSEvent) { twoFingers(.turn, e.phase, at: devicePoint(e), scale: 1, turn: -CGFloat(e.rotation) * .pi / 180) }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func rightMouseDown(with event: NSEvent) { tap(4) }
     var pressed = false
@@ -558,6 +572,44 @@ if CommandLine.arguments.contains("--test") {
     precondition(abs(f1.0.0 - 100) < 0.001 && abs(f1.0.1 - 180) < 0.001 && abs(f1.1.1 - 220) < 0.001)
     let f2 = Screen.fingerPoints(center: (5, 5), sep: 40, angle: 0, size: NSSize(width: 720, height: 1280))
     precondition(f2.0.0 == 0 && f2.1.0 == 40)
+    // What the device hears of a gesture: "action x y finger" of each finger
+    var ends: [Int32] = [0, 0]
+    precondition(pipe(&ends) == 0)
+    let hears = Link(fd: ends[1]), whole = screen.size
+    screen.link = hears; screen.size = NSSize(width: 720, height: 1280)
+    func heard(_ steps: [(Screen.Gesture, NSEvent.Phase, CGFloat)], at: (CGFloat, CGFloat) = (360, 640)) -> [[Int]] {
+        for (what, phase, by) in steps { screen.twoFingers(what, phase, at: at, scale: what == .zoom ? 1 + by : 1, turn: what == .turn ? by : 0) }
+        hears.send("end"); Link.writeQ.sync {}
+        var all = [UInt8](repeating: 0, count: 65536)
+        let n = read(ends[0], &all, all.count)
+        var i = 0, out: [[Int]] = []
+        while i + 5 <= n {
+            let k = Int(all[i + 1]) | Int(all[i + 2]) << 8, t = String(decoding: all[(i + 5)..<(i + 5 + k)], as: UTF8.self)
+            if t.hasPrefix("t ") { out.append(t.dropFirst(2).split(separator: " ").map { Int($0)! }) }
+            i += 5 + k
+        }
+        return out
+    }
+    func check(_ good: Bool, _ what: String) { if !good { print("FAILED: " + what); exit(1) } }
+    // While two fingers scroll, a Mac now and then sees the beginning of a pinch or a turn in it. No finger comes down for that, or it would be a tap.
+    check(heard([(.zoom, .began, 0), (.zoom, .ended, 0)]).isEmpty, "a pinch that is none")
+    check(heard([(.zoom, .began, 0), (.zoom, .changed, 0.01), (.turn, .began, 0), (.turn, .changed, 0.02), (.turn, .ended, 0), (.zoom, .cancelled, 0)]).isEmpty, "a little of both")
+    check(heard([(.zoom, .began, 0), (.zoom, .changed, 0.03), (.zoom, .ended, 0), (.zoom, .began, 0), (.zoom, .changed, 0.04), (.zoom, .ended, 0)]).isEmpty, "two small ones are not a large one")
+    // Each finger of a real one goes further than a tap may (8 dp, 16 pixels here) before it lifts, in a corner, too.
+    for at: (CGFloat, CGFloat) in [(360, 640), (0, 0), (719, 1279)] {
+        for step: (Screen.Gesture, CGFloat) in [(.zoom, 0.07), (.zoom, -0.07), (.turn, 0.08), (.turn, -0.08)] {
+            let t = heard([(step.0, .began, 0), (step.0, .changed, step.1), (step.0, .ended, 0)], at: at)
+            for who in [1001, 1002] {
+                let f = t.filter { $0[3] == who }
+                check(f.map { $0[0] } == [0, 2, 1] && hypot(Double(f[2][1] - f[0][1]), Double(f[2][2] - f[0][2])) > 16, "\(step) at \(at): \(f)")
+            }
+        }
+    }
+    // The fingers stay down until both the pinch and the turn are over.
+    let both = heard([(.zoom, .began, 0), (.zoom, .changed, 0.2), (.turn, .began, 0), (.turn, .changed, 0.1), (.zoom, .ended, 0), (.turn, .changed, 0.1), (.turn, .ended, 0)])
+    check(both.filter { $0[0] != 2 }.map { $0[0] } == [0, 0, 1, 1], "a pinch and a turn: \(both)")
+    screen.link = nil; screen.size = whole
+    close(ends[0]); close(ends[1])
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("tinydroid-\(getpid())")
     try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     let some = ["a.APK", "b.txt", "c.xapk"].map { dir.appendingPathComponent($0) }
